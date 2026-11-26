@@ -213,6 +213,36 @@ def run_epoch(model, loader, device, optimiser, relative_k, frozen) -> dict:
             "r": r, "rmse": float(np.sqrt(((p - t) ** 2).mean()))}
 
 
+def numpy_rng_state() -> dict:
+    """numpy's legacy MT19937 state, in types `weights_only=True` will load back.
+
+    `np.random.get_state()` hands back a numpy array, and `torch.load(..., weights_only=True)`
+    refuses to reconstruct one — it allows tensors and plain Python scalars and nothing else.
+    Carrying the key as a tensor keeps the state exact while keeping the strict loader, which
+    matters because a resume file is a checkpoint like any other: it is pickle, and it is
+    opened by whatever picks the run back up.
+    """
+    kind, keys, pos, has_gauss, cached = np.random.get_state()
+    return {"kind": kind, "keys": torch.tensor(keys.astype(np.int64)), "pos": int(pos),
+            "has_gauss": int(has_gauss), "cached_gaussian": float(cached)}
+
+
+def set_numpy_rng_state(state: dict) -> None:
+    np.random.set_state((state["kind"], state["keys"].numpy().astype(np.uint32),
+                         int(state["pos"]), int(state["has_gauss"]),
+                         float(state["cached_gaussian"])))
+
+
+def write_history(out_dir: Path, history: list) -> None:
+    """After every epoch, not once at the end — a window that is cut off still has its curve."""
+    if not history:
+        return
+    with (out_dir / "history.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(history[0]))
+        writer.writeheader()
+        writer.writerows(history)
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -240,6 +270,13 @@ def main() -> int:
     p.add_argument("--conformer-seed", type=int, default=0,
                    help="validation RDKit seed; independent of training seed, matches inference")
     p.add_argument("--device", default="cpu")
+    p.add_argument("--state", default=None,
+                   help="resumable state file, rewritten after every epoch. Compute here comes "
+                        "in booked windows; without this a run cut off at the end of one loses "
+                        "every epoch it had done")
+    p.add_argument("--max-minutes", dest="max_minutes", type=float, default=None,
+                   help="stop cleanly after the first epoch that crosses this, having written "
+                        "--state; resume with the same command")
     args = p.parse_args()
 
     if args.epochs < 1 or args.batch_size < 1 or not np.isfinite(args.lr) or args.lr <= 0:
@@ -248,6 +285,11 @@ def main() -> int:
         p.error("relative-k and warm-up-epochs must be nonnegative and finite")
     if not 0 <= args.conformer_seed <= 2147483647:
         p.error("conformer seed must be in [0, 2147483647]")
+    if args.max_minutes is not None and (not np.isfinite(args.max_minutes)
+                                         or args.max_minutes <= 0):
+        p.error("max-minutes must be positive and finite")
+    if args.max_minutes is not None and not args.state:
+        p.error("--max-minutes without --state would stop the run and throw the epochs away")
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = args.device if torch.cuda.is_available() else "cpu"
@@ -287,9 +329,30 @@ def main() -> int:
     model_path = out if out.suffix == ".pt" else out / "model.pt"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    history, best, best_epoch = [], float("inf"), -1
+    history, best, best_epoch, best_model = [], float("inf"), -1, None
+    first_epoch, elapsed_before, windows, resumed_from = 1, 0.0, 1, None
+    if args.state and os.path.exists(args.state):
+        # weights_only=True: a resume file is still pickle, and the thing that opens it is
+        # whatever picks the run back up after the window closed.
+        st = torch.load(args.state, map_location=device, weights_only=True)
+        model.load_state_dict(st["model"])
+        optimiser.load_state_dict(st["optimiser"])
+        first_epoch = int(st["epoch"]) + 1
+        best, best_epoch = float(st["best"]), int(st["best_epoch"])
+        best_model, history = st["best_model"], list(st["history"])
+        elapsed_before, windows, resumed_from = float(st["elapsed"]), int(st["windows"]) + 1, int(st["epoch"])
+        # The shuffle order is torch's global generator — DataLoader(shuffle=True) draws its
+        # permutation from it — so restoring that stream is what makes epoch n+1 after a
+        # resume the epoch it would have been without one.
+        torch.set_rng_state(st["torch_rng"].cpu())
+        if st.get("cuda_rng") is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state(st["cuda_rng"].cpu())
+        set_numpy_rng_state(st["numpy_rng"])
+        print(f"resumed after epoch {resumed_from}, best {best:.4f} at epoch {best_epoch} "
+              f"({elapsed_before:.0f}s of training already done)", flush=True)
+
     started = time.time()
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(first_epoch, args.epochs + 1):
         # relative_k_mode=0: double each epoch until the base value is reached (main.py:203)
         relative_k = min(args.relative_k * (2 ** (epoch - 1)) / (2 ** args.warm_up_epochs),
                          args.relative_k)
@@ -314,12 +377,34 @@ def main() -> int:
             best, best_epoch = score, epoch
             # a plain state dict, so it reloads under weights_only=True — which is also what
             # embed_complexes.py expects
-            torch.save(model.state_dict(), model_path)
+            best_model = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            torch.save(best_model, model_path)
 
-    with (out_dir / "history.csv").open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(history[0]))
-        writer.writeheader()
-        writer.writerows(history)
+        write_history(out_dir, history)
+        if args.state:
+            # written whole and renamed, because the window can end during the write
+            tmp = args.state + ".tmp"
+            torch.save({"model": model.state_dict(), "optimiser": optimiser.state_dict(),
+                        "epoch": epoch, "best": best, "best_epoch": best_epoch,
+                        "best_model": best_model, "history": history,
+                        "elapsed": elapsed_before + time.time() - started,
+                        "windows": windows,
+                        "torch_rng": torch.get_rng_state(),
+                        "cuda_rng": (torch.cuda.get_rng_state()
+                                     if torch.cuda.is_available() else None),
+                        "numpy_rng": numpy_rng_state()}, tmp)
+            os.replace(tmp, args.state)
+
+        if args.max_minutes is not None and time.time() - started >= args.max_minutes * 60:
+            print(f"time budget reached after epoch {epoch}; resume with the same --state",
+                  flush=True)
+            break
+
+    # A later window that never beats an earlier one would otherwise leave model.pt holding
+    # whatever the last window happened to write.
+    if best_model is not None and not model_path.exists():
+        torch.save(best_model, model_path)
+    write_history(out_dir, history)
     (out_dir / "summary.json").write_text(json.dumps({
         "model": "tankbind",
         "objectives": "interaction distance map + affinity, the authors' two losses",
@@ -327,6 +412,11 @@ def main() -> int:
                               "reduces to MSE when every pocket is native, which it is here",
         "pockets": "native only — p2rank is not run, the pocket is the ligand centroid",
         "epochs": len(history), "best_epoch": best_epoch, "best_score": best,
+        "epochs_requested": args.epochs,
+        "finished": len(history) >= args.epochs,
+        "state_file": args.state, "max_minutes": args.max_minutes,
+        "compute_windows": windows if args.state else 1,
+        "resumed_after_epoch": resumed_from,
         "selected_on": "val_affinity_mse" if val_dl else "train_affinity_mse",
         "train_complexes": len(train_ds), "val_complexes": len(val_ds) if val_ds else 0,
         "training_ligand_conformer": "crystal",
@@ -338,7 +428,9 @@ def main() -> int:
         "seed": args.seed, "freeze_encoder": args.freeze_encoder,
         "lr": args.lr, "batch_size": args.batch_size,
         "relative_k": args.relative_k, "warm_up_epochs": args.warm_up_epochs,
-        "seconds": round(time.time() - started, 1),
+        # every window's training time, not only this one's
+        "seconds": round(elapsed_before + time.time() - started, 1),
+        "seconds_this_window": round(time.time() - started, 1),
         **provenance,
     }, indent=2) + "\n")
 

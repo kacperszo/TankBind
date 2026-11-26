@@ -100,6 +100,32 @@ class Contract(unittest.TestCase):
             train.run_epoch(model, [batch], 'cpu', optimiser, .5, False)
         self.assertEqual(model.bias.item(), 0.)
 
+    def test_numpy_rng_state_round_trips_under_the_strict_loader(self):
+        # The resume file carries the shuffle streams, and it is loaded with
+        # weights_only=True — which refuses to reconstruct the ndarray np.random.get_state()
+        # hands back. Check both halves: that the state survives torch.save/torch.load
+        # strictly, and that it restores the same draws.
+        np.random.seed(7)
+        np.random.random(3)
+        saved = train.numpy_rng_state()
+        expected = np.random.random(4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'state.pt'
+            torch.save({'numpy_rng': saved}, path)
+            loaded = torch.load(path, map_location='cpu', weights_only=True)['numpy_rng']
+        np.random.seed(123)
+        train.set_numpy_rng_state(loaded)
+        np.testing.assert_array_equal(np.random.random(4), expected)
+
+    def test_history_is_written_every_epoch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            train.write_history(out, [])
+            self.assertFalse((out / 'history.csv').exists())
+            train.write_history(out, [{'epoch': 1, 'train_loss': 2.0}])
+            self.assertEqual((out / 'history.csv').read_text().splitlines(),
+                             ['epoch,train_loss', '1,2.0'])
+
     def test_invalid_validation_fails(self):
         for batches in [[], [Batch(float('nan'))]]:
             with self.assertRaises(ValueError):
