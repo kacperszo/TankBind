@@ -229,3 +229,238 @@ python compare_knn_graph.py --complexes /data --check knn_reference.npz
   must precede any `RUN` that needs python.
 - Weights load through `torch.load`, which is pickle and so code execution on deserialisation. The
   checkpoints here scan clean (only a plain state dict), but run them network-off regardless.
+## One atom order, and the bug that came of having two
+
+`extract_torchdrug_feature_from_mol` joins two things that were numbered independently.
+`coords` came from the molecule's conformer — the order its sdf or mol2 file lists atoms in —
+while the node and bond features came from `molecule_features(Chem.MolToSmiles(mol))`, which
+reparses the canonical SMILES and therefore numbers atoms in *canonical* order. The only
+consistency check was
+
+```python
+assert coords.shape[0] == compound_node_features.shape[0]
+```
+
+and a count cannot see a permutation. The authors knew: their
+`construction_PDBbind_training_and_test_dataset.ipynb` renumbers every training ligand into a
+directory called `renumber_atom_index_same_as_smiles` (cells 11-13) and featurises from *that*
+(cell 38). `write_renumbered_sdf` survived into this fork with no caller anywhere in its Python.
+
+**How often the two orders differ.** Measured over the CASF-2016 core set: **281 of 285**
+crystal ligands are permuted. On `10gs`, 12 of 33 positions carry a node feature describing a
+different element from the atom whose coordinates sit at that index.
+
+**What it cost.** `construct_data_from_graph_gvp` builds `dis_map` from `coords`, while the
+model's interaction tensor is indexed along its ligand axis by the GIN's node order — the
+feature order. So the distance target was permuted against the prediction it supervises, and
+`compound_pair`, the intra-ligand distance distribution, was permuted against the ligand nodes
+it conditions. Measured with the authors' own `self_dock.pt` on 30 PDBbind complexes, reading
+the contact MSE between the predicted map and the crystal one:
+
+| | mean contact MSE | lower on |
+|---|---|---|
+| as the fork featurised the crystal ligand | 0.5953 | 2 / 30 |
+| with the molecule renumbered first | **0.1276** | 28 / 30 |
+
+Affinity predictions moved 0.65 pK on average and 1.68 at worst. Nothing raised, no shape
+changed, and every stored reference reproduced perfectly — the permutation is invisible to any
+check that compares a run against its own earlier output.
+
+**The default inference path was mostly spared, and "mostly" is the point.** A fresh RDKit
+conformer is built *from* the canonical SMILES, so its file order usually already is the
+canonical order — but not always: 15 of the 285 core-set ligands still came out permuted,
+because the sdf round trip inside conformer generation can change how RDKit perceives the
+molecule. In those 15 the permutation turns out to swap symmetry-equivalent atoms, so the
+measured effect on the stored embeddings is at most 9.6e-04 and on the affinity at most 7e-04,
+far inside the tier tolerance. The crystal-ligand input is where the damage was, and that is
+the input the trainer uses.
+
+The fix is one `Chem.RenumberAtoms` inside `extract_torchdrug_feature_from_mol`, so the two
+orders cannot drift apart again whichever molecule arrives, plus a check that the renumbering
+actually took. `test_atom_order.py` is the regression test:
+
+```bash
+python test_atom_order.py --complexes /data --n 25
+```
+
+It asserts two things per ligand, on the crystal pose and on the RDKit conformer. Every atom's
+element, degree and hydrogen count, decoded out of the node-feature one-hots, must match the
+atom whose coordinates sit at that index — recovered from the geometry, so the test does not
+depend on the featuriser having renumbered. And every bond in `edge_list` must be shorter than
+2.5 A in `coords`, which is what a covalent bond between heavy atoms is. Against the code as it
+was, the second check fails on 24 of 68 bonds on `10gs` with a worst "bond" of 9.40 A; against
+the fixed code, 120 of 120 featurisations over 60 core-set complexes are self-consistent.
+
+## Training in compute windows
+
+`train_complexes.py` takes `--state <file>` and `--max-minutes <n>`. The state file is rewritten
+after every epoch — whole, to a temporary name, then renamed, because a window can end during
+the write — and carries the model, the optimiser, the best score and its epoch, the best weights
+seen so far, the history, the accumulated training time, and the random streams. Resuming is the
+same command again:
+
+```bash
+python train_complexes.py ... --epochs 30 --state /outputs/state.pt --max-minutes 300
+python train_complexes.py ... --epochs 30 --state /outputs/state.pt --max-minutes 300   # continues
+```
+
+`history.csv` is now written after every epoch rather than once at the end, so a window that is
+killed outright still leaves its curve, and `summary.json` records `compute_windows`,
+`resumed_after_epoch` and `finished`.
+
+Two details worth keeping. The shuffle order is torch's *global* generator, because
+`DataLoader(shuffle=True)` draws its permutation from it — restoring `torch.get_rng_state()` is
+what makes the epoch after a resume the epoch it would have been. And the numpy state is stored
+as a tensor rather than as the array `np.random.get_state()` returns, because the state file is
+loaded with `weights_only=True` and that loader refuses to reconstruct an ndarray; a resume file
+is a pickle like any other and is opened by whatever picks the run back up.
+
+Verified by running the same four epochs twice, once uninterrupted and once as two windows of
+two. The resumed run reports `resumed after epoch 2`, the Adam step counter in the state file
+reads 8 after four epochs of two batches, and the two runs' epoch 3 and 4 agree to four
+significant figures — which is the agreement two independent CPU processes of this model reach
+anyway, since their epoch 1 already differs in the ninth digit.
+
+## Pretraining on MD frames
+
+TankBind's `forward` already returns a predicted distance between every pocket residue and every
+ligand atom, and the authors' own contact loss already scores it. On a molecular-dynamics frame
+that label is free, so the encoder can be pretrained through the authors' head with nothing
+invented in between — no head of ours, no chosen marginal of the interaction tensor, no target
+definition that needs defending.
+
+```bash
+python prepare_md_frames.py --frames /frames --descriptors /frames/descriptors.csv \
+    --ids /splits/train.csv --out /cache/md_train --gap 12 --stride 3 --workers 16
+python pretrain_md.py --train /cache/md_train --val /cache/md_val \
+    --target forecast --out /outputs --epochs 20 --device cuda:0 \
+    --state /outputs/state.pt --max-minutes 300
+```
+
+`prepare_md_frames.py` featurises frames into sharded `npz` and is resumable: shards already on
+disk are kept and the metadata file that marks the build complete is written last. It exists
+because `TankBindDataSet` loads every protein graph into memory on construction, and because
+`get_keepNode` is a Python loop over every residue that belongs in a cache rather than in the
+training loop.
+
+`pretrain_md.py` offers three targets:
+
+| `--target` | what is predicted | head | floor to beat |
+|---|---|---|---|
+| `absolute` | frame n's own distance map — the authors' training objective | theirs, `self.linear` | the best constant |
+| `forecast` | the distance map at frame n+gap | theirs, `self.linear` | persistence: copying frame n |
+| `scalar` | descriptor columns of frame n+gap | ours, an MLP on the pooled embedding | persistence |
+
+It writes `encoder.pt` cut with `transfer.is_head` — reused, not restated, because restating a
+prefix list is how an encoder and an embedding end up naming different cuts, and that failure is
+silent. On a smoke run the cut came out at 272 tensors and 1,846,236 parameters and transferred
+back into a fresh model with nothing left over.
+
+Three things this costs, all of them properties of the data rather than of the model:
+
+- **The forecast target needs no superposition, deliberately.** A distance map computed entirely
+  inside frame n+gap is invariant to the whole complex translating and tumbling between the two
+  frames. Mixing frame n's protein with frame n+gap's ligand would have needed a Kabsch fit on
+  the pocket backbone and made the target depend on how well that fit happened to work.
+- **The residue set is not constant along a MISATO trajectory.** These frames are
+  pocket-truncated per frame, and which residues survive changes: on `10gs_run_0`, frame 000
+  keeps 106 residues and frame 012 keeps 112, differing by eight in both directions. So the
+  forecast target is defined on the residues the two frames share, matched by chain, number,
+  insertion code and residue name rather than by position, and masked where they do not. The
+  input graph stays frame n's full pocket either way, so the absolute and forecast arms see the
+  same inputs. Atom correspondence is checked the same way, through the canonical SMILES.
+- **Persistence may be unbeatable at a 1 ns gap.** On a smoke set of eight validation frames
+  from two complexes, copying frame n's map scored 0.167 against the forecast target while the
+  best constant scored 0.817 — so the map barely moves in 1 ns, and a model has very little room
+  between the two. That is a small sample and not a result, but it is the number to look at
+  first before spending a card on this arm.
+
+## Building the GPU image
+
+Never built on this machine; what follows is the recipe and what an audit of `Containerfile.gpu`
+found, not a build log.
+
+```bash
+podman build --format=docker -f Containerfile.gpu -t tankbind-torch:latest .
+```
+
+**It needs the network, and nothing in it can be mirrored from this repository.** The downloads
+are: the base image `docker.io/mambaorg/micromamba:1.5.8`; from conda-forge `python=3.10`,
+`rdkit=2024.03.5`, `biopython`, `freesasa`, `h5py`, `python-lmdb`, `mkl<2024` and `libstdcxx-ng`
+with their dependencies; from PyPI `torch==2.5.1`, which is the CUDA build and pulls the
+`nvidia-*` runtime wheels with it — that one line is the bulk of the several gigabytes — then
+`torch_geometric`, `atom3d==0.2.6`, `torchmetrics==1.5.2`, `scikit-learn`, `numpy<2`, `pandas`,
+`scipy` and `tqdm`. Everything the image needs *from the repository* is tracked, including both
+checkpoints in `saved_models/`, which are plain git blobs with no LFS; no `COPY` here depends on
+an untracked artefact.
+
+Then verify, on the card, in this order. Nothing below needs more than a few minutes. `--gpus
+all` is written here because it is what both engines accept; Podman will also take
+`--device nvidia.com/gpu=all` where a CDI spec is installed and current.
+
+```bash
+# 1. the card is actually reachable from inside the image
+podman run --rm --gpus all tankbind-torch:latest \
+    python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+
+# 2. the same complexes, on the card, against a CPU run of the same image
+podman run --rm --network=none --read-only --tmpfs /tmp:rw,size=2g --gpus all \
+    -v /path/to/complexes:/data:ro -v /path/to/outputs:/outputs:rw,U \
+    -v "$PWD/saved_models:/ckpt:ro" tankbind-torch:latest \
+    sh -c 'cd /tmp && python /work/embed_complexes.py --complexes /data --model /ckpt/self_dock.pt --out /outputs/gpu.npz --workdir /outputs/work-gpu --predict /outputs/gpu.csv --device cuda:0'
+
+# 3. the invariance and transfer checks, on the card
+podman run --rm --network=none --gpus all -v /path/to/complexes:/data:ro \
+    -v "$PWD/saved_models:/ckpt:ro" tankbind-torch:latest \
+    sh -c 'cd /tmp && python /work/test_invariance.py --complexes /data --model /ckpt/self_dock.pt --n 2 --trials 2 --device cuda:0'
+
+# 4. one training epoch on the card, then resume it
+#    (--shm-size 4g: torch moves tensors between workers through /dev/shm, which is 64 MB by default)
+```
+
+Step 2 is the one that matters: the embeddings must agree with a CPU run of the *same image* to
+the tolerance this tier already declares, and the predictions must agree more tightly than that.
+A GPU run that merely finishes proves nothing.
+
+What the audit changed, all of it unbuilt and therefore to be confirmed by the first build:
+
+- **`scikit-learn` was an undeclared dependency.** `tankbind/metrics.py` imports
+  `confusion_matrix` and `classification_report`, `tankbind/utils.py` star-imports `metrics`, and
+  `tankbind/data.py` imports `utils` — so both entry points need it. It was arriving
+  transitively through `atom3d`. It is named explicitly now, and the build-time check imports
+  `data`, `utils` and `model` rather than only asserting the feature widths, which is what makes
+  an undeclared transitive dependency fail at build time instead of in a run.
+- **Nothing asserted that torch was a CUDA build.** `pip install torch==2.5.1` resolving to a CPU
+  wheel would have produced an image that builds, imports, runs and is silently CPU-only. The
+  check now asserts `torch.version.cuda is not None`.
+- **`--device cuda:0` used to fall back to the CPU without saying so.** Both entry points read
+  `args.device if torch.cuda.is_available() else "cpu"`, which turns a card that failed to appear
+  into a silent CPU run: the same numbers, twenty times slower, and nothing in the output to say
+  which processor produced them. They now stop and say so.
+- **`numpy<2` is load-bearing, not caution.** `tankbind/data.py` builds
+  `torch.tensor([<numpy bool>])`, which raises `TypeError` under numpy 2.
+- **A `.dockerignore` was added** so a working tree that happens to hold `outputs/` or `memory/`
+  cannot bake them into the image. Both are gitignored, so an image built from such a tree would
+  differ from one built from a clean clone and nothing in the build output would say which one
+  you had.
+
+Two things the audit found and did *not* change. `requests` is imported at the top of
+`tankbind/feature_utils.py` and is not declared anywhere either; it arrives transitively today,
+and it is used only by `split_protein_and_ligand`, which downloads a ligand from RCSB and is on
+no path here. And a comment in `Containerfile.gpu` still calls the scatter replacement
+`tankbind/scatter_ops.py`; the file is `tankbind/torch_ops.py`.
+
+One more trap for whoever builds this. `torch.load`'s default for `weights_only` flipped to
+`True` in torch 2.6, and `TankBindDataSet.__init__` calls `torch.load` on its processed cache —
+which holds a pandas DataFrame — without passing the argument. At the pinned 2.5.1 that is fine.
+Raising the pin without touching `data.py` turns every cached dataset into an
+`UnpicklingError`.
+
+## Expected throughput
+
+Unknown. This model has never been timed on a card, and no estimate here should be quoted as a
+measurement. The only anchor that exists is one epoch over two training and two validation
+complexes in 1.7 s on CPU. Memory, not arithmetic, is what the triangle stack costs: with P
+pocket residues the `protein_pair` tensor is P x P x 128, which is about 9.6 MB in fp32 for a
+137-residue PDBbind pocket and about 4.3 MB for a 92-residue MISATO frame, and three tensors of
+that shape are re-derived in each of the five rounds.
