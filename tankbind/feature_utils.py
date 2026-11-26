@@ -51,12 +51,39 @@ def read_mol(sdf_fileName, mol2_fileName, verbose=False):
     return mol, problem
 
 
+def smiles_atom_output_order(mol):
+    """The atom order `Chem.MolToSmiles` just emitted, as a list of original atom indices.
+
+    RDKit stashes it on the molecule as a computed property, and only after a SMILES has
+    actually been written — so the `MolToSmiles` call below is not redundant.
+    """
+    Chem.MolToSmiles(mol)
+    return list(mol.GetPropsAsDict(includePrivate=True,
+                                   includeComputed=True)['_smilesAtomOutputOrder'])
+
+
+def canonicalise_atom_order(mol):
+    """Renumber `mol` into canonical-SMILES atom order, which is the order its features
+    will be built in.
+
+    This is the authors' `write_renumbered_sdf` step without the file round trip. Their
+    `construction_PDBbind_training_and_test_dataset.ipynb` renumbers every training ligand
+    into `renumber_atom_index_same_as_smiles/` (cells 11-13) *before* featurising it (cell 38);
+    this fork called `extract_torchdrug_feature_from_mol` on the molecule as read instead, and
+    that function takes coordinates from the molecule while taking node and bond features from
+    a reparse of its canonical SMILES. See that function's docstring for what went wrong.
+    """
+    order = smiles_atom_output_order(mol)
+    if order == list(range(mol.GetNumAtoms())):
+        return mol
+    return Chem.RenumberAtoms(mol, order)
+
+
 def write_renumbered_sdf(toFile, sdf_fileName, mol2_fileName):
     # read in mol
     mol, _ = read_mol(sdf_fileName, mol2_fileName)
     # reorder the mol atom number as in smiles.
-    m_order = list(mol.GetPropsAsDict(includePrivate=True, includeComputed=True)['_smilesAtomOutputOrder'])
-    mol = Chem.RenumberAtoms(mol, m_order)
+    mol = canonicalise_atom_order(mol)
     w = Chem.SDWriter(toFile)
     w.write(mol)
     w.close()
@@ -152,6 +179,30 @@ def get_compound_pair_dis_distribution(coords, LAS_distance_constraint_mask=None
 
 
 def extract_torchdrug_feature_from_mol(mol, has_LAS_mask=False):
+    """Coordinates and graph features for one ligand, in **one** atom order.
+
+    The atom order is the trap. `coords` comes from the molecule's conformer, i.e. the order
+    the sdf/mol2 file lists atoms in, while `molecule_features(Chem.MolToSmiles(mol))`
+    reparses the canonical SMILES and therefore numbers atoms in *canonical* order. For a
+    PDBbind crystal ligand those two orders almost never coincide — 281 of the 285 CASF-2016
+    core-set ligands are permuted — so row j of `coords` and row j of `compound_node_features`
+    described different atoms. Nothing raised: the shapes agree, the assert below only counts.
+
+    Downstream, `construct_data_from_graph_gvp` builds `dis_map` from `coords` while the
+    model's interaction tensor `z` is indexed along its ligand axis by the GIN's node order,
+    which is the feature order. So the training distance target was permuted against the
+    prediction it supervises, and `compound_pair` — built here from `coords` — was permuted
+    against the ligand nodes it conditions.
+
+    Measured with the authors' own `self_dock.pt` over 30 PDBbind complexes: mean contact MSE
+    0.5953 as the fork featurised them against 0.1276 with the molecule renumbered first,
+    lower on 28 of 30, and affinity predictions moving 0.65 pK on average.
+
+    The fix is the authors' own: they renumber every ligand to canonical-SMILES order before
+    featurising it. Doing it here rather than in the callers means the two orders cannot drift
+    apart again, whichever molecule arrives.
+    """
+    mol = canonicalise_atom_order(mol)
     coords = mol.GetConformer().GetPositions()
     if has_LAS_mask:
         LAS_distance_constraint_mask = get_LAS_distance_constraint_mask(mol)
@@ -170,6 +221,13 @@ def extract_torchdrug_feature_from_mol(mol, has_LAS_mask=False):
     assert edge_weight.max() == 1
     assert edge_weight.min() == 1
     assert coords.shape[0] == compound_node_features.shape[0]
+    # A count cannot see a permutation, so check the orders themselves: after the renumber
+    # above, writing the canonical SMILES must emit the atoms in the order they are stored in.
+    order = smiles_atom_output_order(mol)
+    if order != list(range(mol.GetNumAtoms())):
+        raise ValueError(
+            "ligand atom order is not canonical after renumbering, so `coords` and the node "
+            f"features describe different atoms: _smilesAtomOutputOrder = {order}")
     edge_feature = torch.from_numpy(edge_feature_np)
     x = (coords, compound_node_features, edge_list, edge_feature, pair_dis_distribution)
     return x
