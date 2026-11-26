@@ -1,0 +1,7 @@
+# Keep local run artefacts out of the image. Both are gitignored, so an image built from a
+# working tree that happens to hold them would differ from one built from a clean clone —
+# and nothing in the build output would say which one you had.
+outputs/
+memory/
+**/__pycache__
+.git

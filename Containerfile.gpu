@@ -66,19 +66,42 @@ RUN pip install --no-cache-dir torch_geometric
 RUN pip install --no-cache-dir \
         "atom3d==0.2.6" \
         "torchmetrics==1.5.2" \
+        # scikit-learn is a real dependency and was undeclared: tankbind/metrics.py imports
+        # confusion_matrix and classification_report, and tankbind/utils.py star-imports
+        # metrics, so `import utils` — which data.py does, which both entry points do —
+        # fails without it. It arrived transitively through atom3d; named here so a change
+        # in atom3d's dependencies cannot remove it silently.
+        scikit-learn \
+        # numpy<2 is load-bearing, not caution: data.py:127 does
+        # torch.tensor([<numpy bool>]), which raises TypeError under numpy 2.
         "numpy<2" \
         pandas scipy tqdm
 
 WORKDIR /work
+# Everything this image needs is tracked in the repository — in particular
+# saved_models/self_dock.pt and saved_models/re_dock.pt, which are plain git blobs with no
+# LFS. Nothing here depends on a file that only exists in somebody's working tree, and that
+# is a property to keep: a COPY that silently needs an untracked artefact makes the image
+# unreproducible from a clone and nothing says so.
 COPY . /work
 
 # Assert the feature dimensions, not just that the imports resolve: the whole risk in this
 # port is a silently different feature space. 21/56 is what torchdrug 0.1.2 produced and what
 # the published weights expect.
+#
+# Three other things are asserted here because each would otherwise be found at run time, on
+# a card that had been booked for the occasion: that torch is a CUDA build and not the CPU
+# wheel pip would happily serve instead; that the two compiled PyG extensions have not crept
+# back in (either one re-pins the whole image to a single torch ABI); and that `data` and
+# `utils` import at all, which is the check that catches an undeclared transitive dependency
+# such as scikit-learn.
 RUN python -c "import torch, torch_geometric, atom3d, sys; sys.path.insert(0, '/work'); \
+sys.path.insert(0, '/work/tankbind'); \
 import importlib.util as u; \
 assert u.find_spec('torch_scatter') is None, 'torch_scatter crept back in'; \
 assert u.find_spec('torch_sparse') is None, 'torch_sparse crept back in'; \
+assert torch.version.cuda is not None, 'this is the CPU build of torch; the GPU image needs a CUDA wheel'; \
+import data, utils, model; \
 from rdkit import Chem; from tankbind_features import molecule_features; \
 n, _e, _w, f = molecule_features('CCO'); \
 assert (f.shape[-1], n.shape[-1]) == (21, 56), f'features are {f.shape[-1]}/{n.shape[-1]}, expected 21/56'; \

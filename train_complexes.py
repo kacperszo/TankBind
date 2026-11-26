@@ -57,7 +57,8 @@ from feature_utils import (extract_torchdrug_feature_from_mol,  # noqa: E402
                            get_clean_res_list, get_protein_feature)
 from model import get_model  # noqa: E402
 
-from embed_complexes import read_ligand, rdkit_conformer, trim_bond_features  # noqa: E402
+from embed_complexes import (read_ligand, rdkit_conformer,  # noqa: E402
+                             resolve_device, trim_bond_features)
 from transfer import set_training_mode, transfer_encoder  # noqa: E402
 
 RDLogger.DisableLog("rdApp.*")
@@ -292,7 +293,7 @@ def main() -> int:
         p.error("--max-minutes without --state would stop the run and throw the epochs away")
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    device = args.device if torch.cuda.is_available() else "cpu"
+    device = resolve_device(args.device)
 
     root = args.cache or args.workdir
     train_ds = build_dataset(os.path.join(root, Path(args.labels).stem),

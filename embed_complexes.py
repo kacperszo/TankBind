@@ -152,6 +152,21 @@ def trim_bond_features(edge_feature: torch.Tensor) -> torch.Tensor:
     return edge_feature[:, keep]
 
 
+def resolve_device(requested: str) -> str:
+    """Honour `--device`, or say why it cannot be honoured.
+
+    This used to read `requested if torch.cuda.is_available() else "cpu"`, which turns a card
+    that failed to appear into a silent CPU run — the same numbers, twenty times slower, and
+    nothing in the output to say which processor produced them. A missing card is a fact about
+    the host worth stopping for, not a fallback.
+    """
+    if requested.startswith("cuda") and not torch.cuda.is_available():
+        raise SystemExit(
+            f"--device {requested} was asked for and torch reports no CUDA device. "
+            "Run with --device cpu if that is what you meant.")
+    return requested
+
+
 def pooled(z: torch.Tensor, z_mask: torch.Tensor) -> torch.Tensor:
     """The authors' readout_mode 1 aggregation, model.py:119."""
     masked = z * z_mask.unsqueeze(-1)
@@ -174,7 +189,7 @@ def main() -> None:
                         help="ETKDG seed for --ligand-conformer rdkit")
     args = parser.parse_args()
 
-    device = args.device if torch.cuda.is_available() else "cpu"
+    device = resolve_device(args.device)
     parser_pdb = PDBParser(QUIET=True)
     # Its own subdirectory: args.workdir is also TankBind_prediction's dataset root, and the
     # conformer files are written before that dataset exists.
