@@ -4,6 +4,31 @@ import torch
 from torch_geometric.data import Dataset, InMemoryDataset, download_url
 from utils import construct_data_from_graph_gvp
 
+
+def load_processed_cache(path):
+    """Load one of this dataset's OWN processed cache files.
+
+    `torch.load`'s default for `weights_only` flipped to True in torch 2.6. These caches hold a
+    pandas DataFrame beside the tensor dicts, so under 2.6+ every one of them raises
+    `UnpicklingError: Unsupported global: GLOBAL pandas.core.frame.DataFrame`. This fork's README
+    predicted exactly that before the pin was raised, and on 2026-12-01 raising it to 2.7.1+cu128
+    -- which was forced, because the card is sm_120 and the cu124 wheels stop at sm_90 -- made it
+    happen.
+
+    `weights_only=False` is deliberate HERE and nowhere else. The distinction that makes it safe
+    is provenance, not convenience: these files are written by this repository's own
+    preprocessing, into a directory this process chose, from inputs it already parsed. They are
+    not model weights and they never came from outside. Allowlisting the pandas classes instead
+    was tried first and does not terminate at DataFrame -- the pickle reaches BlockManager, the
+    numpy reconstructors and the dtype machinery in turn, so the allowlist would have to grow
+    into most of pandas' internals, which protects nothing while looking as though it does.
+
+    **Every checkpoint load in this fork stays strict.** If you are reading this because you want
+    to load a `.pt` someone sent you, this is not the function for it: scan it with
+    `tools/scan_pickle.py` and load it with `weights_only=True`, or launder it in a container.
+    """
+    return torch.load(path, weights_only=False)
+
 class TankBind_prediction(Dataset):
     def __init__(self, root, data=None, protein_dict=None, compound_dict=None, proteinMode=0, compoundMode=1,
                 pocket_radius=20, shake_nodes=None,
@@ -13,9 +38,9 @@ class TankBind_prediction(Dataset):
         self.compound_dict = compound_dict
         super().__init__(root, transform, pre_transform, pre_filter)
         print(self.processed_paths)
-        self.data = torch.load(self.processed_paths[0])
-        self.protein_dict = torch.load(self.processed_paths[1])
-        self.compound_dict = torch.load(self.processed_paths[2])
+        self.data = load_processed_cache(self.processed_paths[0])
+        self.protein_dict = load_processed_cache(self.processed_paths[1])
+        self.compound_dict = load_processed_cache(self.processed_paths[2])
         self.proteinMode = proteinMode
         self.pocket_radius = pocket_radius
         self.compoundMode = compoundMode
@@ -64,9 +89,9 @@ class TankBindDataSet(Dataset):
         self.compound_dict = compound_dict
         super().__init__(root, transform, pre_transform, pre_filter)
         print(self.processed_paths)
-        self.data = torch.load(self.processed_paths[0])
-        self.protein_dict = torch.load(self.processed_paths[1])
-        self.compound_dict = torch.load(self.processed_paths[2])
+        self.data = load_processed_cache(self.processed_paths[0])
+        self.protein_dict = load_processed_cache(self.processed_paths[1])
+        self.compound_dict = load_processed_cache(self.processed_paths[2])
         self.add_noise_to_com = add_noise_to_com
         self.proteinMode = proteinMode
         self.compoundMode = compoundMode
@@ -175,7 +200,7 @@ def get_data(data_mode, logging, addNoise=None):
 
         all_pocket_test_fileName = f"{pre}/apr23_testset_pdbbind_gvp_pocket_radius20/"
         all_pocket_test = TankBindDataSet(all_pocket_test_fileName)
-        all_pocket_test.compound_dict = torch.load(f"{pre}/compound_dict.pt")
+        all_pocket_test.compound_dict = load_processed_cache(f"{pre}/compound_dict.pt")
         # info is used to evaluate the test set. 
         info = None
         # info = pd.read_csv(f"{pre}/apr23_testset_pdbbind_gvp_pocket_radius20_info.csv", index_col=0)
@@ -187,7 +212,7 @@ def get_data(data_mode, logging, addNoise=None):
         # compoundMode = 1 is for GIN model.
         new_dataset = TankBindDataSet(f"{pre}/apr22_pdbbind_gvp_pocket_radius20", add_noise_to_com=add_noise_to_com)
         # load GIN embedding for compounds.
-        new_dataset.compound_dict = torch.load(f"{pre}/pdbbind_compound_dict_with_LAS_distance_constraint_mask.pt")
+        new_dataset.compound_dict = load_processed_cache(f"{pre}/pdbbind_compound_dict_with_LAS_distance_constraint_mask.pt")
         new_dataset.data = new_dataset.data.query("c_length < 100 and native_num_contact > 5").reset_index(drop=True)
         d = new_dataset.data
         only_native_train_index = d.query("use_compound_com and group =='train'").index.values
@@ -204,7 +229,7 @@ def get_data(data_mode, logging, addNoise=None):
 
         all_pocket_test_fileName = f"{pre}/apr23_testset_pdbbind_gvp_pocket_radius20/"
         all_pocket_test = TankBindDataSet(all_pocket_test_fileName)
-        all_pocket_test.compound_dict = torch.load(f"{pre}/pdbbind_test_compound_dict_based_on_rdkit.pt")
+        all_pocket_test.compound_dict = load_processed_cache(f"{pre}/pdbbind_test_compound_dict_based_on_rdkit.pt")
         # info is used to evaluate the test set.
         info = None
         # info = pd.read_csv(f"{pre}/apr23_testset_pdbbind_gvp_pocket_radius20_info.csv", index_col=0)
