@@ -39,7 +39,18 @@ RUN micromamba install -y -n base -c conda-forge \
 ENV PATH=/opt/conda/bin:${PATH}
 ENV LD_LIBRARY_PATH=/opt/conda/lib
 
-RUN pip install --no-cache-dir torch==2.5.1
+# torch 2.7.1+cu128, not 2.5.1. Measured on 2026-12-01: the card this is built for is an
+# RTX PRO 6000 Blackwell at **sm_120**, and the default PyPI torch 2.5.1 wheel is cu124, whose
+# kernels stop at sm_90. A calibration epoch on it died in the first embedding lookup with
+# "CUDA error: no kernel image is available for execution on the device" -- which reads like a
+# driver or a model problem and is neither. `torch.cuda.get_arch_list()` is the thing to check:
+# 2.5.1+cu124 offers sm_50..sm_90, while 2.7.1+cu128 offers sm_75, sm_80, sm_86, sm_90, sm_100,
+# sm_120 and compute_120. The same wheel is what the IGN image on this host already runs.
+#
+# This bump costs nothing precisely because the compiled PyG extensions are gone (see below):
+# with no torch_scatter/torch_sparse/torch_cluster wheel to match, there is no ABI to pin to,
+# which is the whole reason that removal was worth doing.
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu128 torch==2.7.1
 
 # **No compiled PyG extensions, and therefore no torch pin.** torch_scatter, torch_sparse and
 # torch_cluster used to come from a per-torch wheel index here, which is what held this tier at
