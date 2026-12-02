@@ -81,7 +81,13 @@ def owning_atoms(mol, coords):
         d = np.linalg.norm(positions - row, axis=1)
         owners.append(int(np.argmin(d)))
     if sorted(owners) != list(range(mol.GetNumAtoms())):
-        raise ValueError("coordinates do not match the molecule they came from")
+        # Nearest-position matching is a bijection unless two atoms occupy the same point, and
+        # ETKDG does produce such conformers: 5jm4's has two carbons at 0.000000 A apart,
+        # measured 2026-12-02. That is a degenerate input rather than an order disagreement,
+        # so it is reported by its own name.
+        duplicates = len(owners) - len(set(owners))
+        raise ValueError(f"{duplicates} coordinates do not identify a unique atom — two or more "
+                         f"atoms occupy the same position, so this conformer is degenerate")
     return [mol.GetAtomWithIdx(i) for i in owners]
 
 
@@ -93,10 +99,29 @@ def check_one(mol, label: str) -> list[str]:
     node_f = node_f.numpy()
     n = mol.GetNumAtoms()
 
-    if smiles_atom_output_order(canonicalise_atom_order(mol)) != list(range(n)):
-        problems.append(f"{label}: renumbering is not idempotent — canonical order is unstable")
+    # Renumbering is NOT idempotent in general, and requiring that it be was wrong. Canonical
+    # ranking breaks ties between symmetry-equivalent atoms arbitrarily, so a molecule with a
+    # graph automorphism lands on an automorphic image instead of the identity and oscillates
+    # rather than converging — 54 of the 16,379 PDBbind training ligands, benzene among them.
+    # What must hold is weaker and is what the featuriser now enforces: the permutation is a
+    # symmetry of the bond graph, under which nothing this function can measure changes. The two
+    # checks below are the ones that decide, and they read the geometry rather than the order.
+    renumbered = canonicalise_atom_order(mol)
+    order = smiles_atom_output_order(renumbered)
+    if order != list(range(n)):
+        position = [0] * n
+        for emitted_at, atom in enumerate(order):
+            position[atom] = emitted_at
+        bonds_of = {frozenset((b.GetBeginAtomIdx(), b.GetEndAtomIdx()))
+                    for b in renumbered.GetBonds()}
+        if {frozenset(position[a] for a in bond) for bond in bonds_of} != bonds_of:
+            problems.append(f"{label}: canonical order is unstable and the permutation is not a "
+                            f"symmetry of the bond graph — _smilesAtomOutputOrder = {order}")
 
-    atoms = owning_atoms(mol, coords)
+    try:
+        atoms = owning_atoms(mol, coords)
+    except ValueError as e:
+        return problems + [f"{label}: {e}"]
     for name, block, vocab, getter in (
             ("element", ELEMENT_SLICE, ATOM_VOCAB, lambda a: a.GetSymbol()),
             ("degree", DEGREE_SLICE, DEGREE_VOCAB, lambda a: a.GetDegree()),
@@ -128,11 +153,19 @@ def main() -> int:
     p.add_argument("--n", type=int, default=25, help="how many complexes to check")
     p.add_argument("--workdir", default="/tmp/tankbind-atom-order")
     p.add_argument("--conformer-seed", type=int, default=0)
+    p.add_argument("--ids", help="check exactly these complexes (comma- or space-separated, or "
+                                 "a path to a file of them) instead of the first --n. The point "
+                                 "of naming them is to re-check a set that is interesting rather "
+                                 "than a set that sorts early.")
     args = p.parse_args()
 
     os.makedirs(args.workdir, exist_ok=True)
-    ids = sorted(d for d in os.listdir(args.complexes)
-                 if os.path.isdir(os.path.join(args.complexes, d)))[:args.n]
+    if args.ids:
+        text = (open(args.ids).read() if os.path.exists(args.ids) else args.ids)
+        ids = [t for t in text.replace(",", " ").split() if t]
+    else:
+        ids = sorted(d for d in os.listdir(args.complexes)
+                     if os.path.isdir(os.path.join(args.complexes, d)))[:args.n]
 
     checked, bad = 0, 0
     for cid in ids:
@@ -142,7 +175,18 @@ def main() -> int:
         except Exception as e:
             print(f"  skip  {cid}: {type(e).__name__}: {e}")
             continue
-        conformer = rdkit_conformer(crystal, cid, args.workdir, args.conformer_seed)
+        try:
+            conformer = rdkit_conformer(crystal, cid, args.workdir, args.conformer_seed)
+        except Exception as e:
+            # ETKDG does not embed every ligand. That is a property of the molecule, not a
+            # disagreement between two atom orders, so it must not abort the sweep.
+            print(f"  skip  {cid} rdkit: no conformer ({type(e).__name__}: {e})")
+            checked += 1
+            problems = check_one(crystal, f"{cid} crystal")
+            bad += bool(problems)
+            for line in problems:
+                print(f"  FAIL  {line}")
+            continue
         for label, mol in ((f"{cid} crystal", crystal), (f"{cid} rdkit", conformer)):
             checked += 1
             problems = check_one(mol, label)

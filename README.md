@@ -291,6 +291,55 @@ depend on the featuriser having renumbered. And every bond in `edge_list` must b
 was, the second check fails on 24 of 68 bonds on `10gs` with a worst "bond" of 9.40 A; against
 the fixed code, 120 of 120 featurisations over 60 core-set complexes are self-consistent.
 
+`--ids` names the complexes to check, as a list or a file of them, instead of taking the first
+`--n` in sorted order. A set that is interesting is rarely a set that sorts early.
+
+### The identity was the wrong thing to demand
+
+Renumbering a molecule into canonical order is **not idempotent**, and the first version of both
+the guard and this test assumed it was. Canonical ranking breaks ties between symmetry-equivalent
+atoms arbitrarily, so a molecule with a graph automorphism lands on *an* automorphic image rather
+than on the identity, and renumbering it again oscillates instead of converging. `1l83` is benzene
+bound in T4 lysozyme and comes back as `[2, 1, 0, 5, 4, 3]` — a reflection of the hexagon.
+
+On 2026-12-02 that demand rejected 54 of the 16,379 PDBbind training complexes, after a
+1 h 07 min featurisation pass, and took the run down with them. Every one of the 54 was measured
+and every one was harmless: the permutation preserved the bond set, and the node features were
+invariant under it. That is not a coincidence, it is what an automorphism is. Under one:
+
+* node features are constant on each symmetry class, so row *i* holds atom *i*'s features
+  whichever image was emitted;
+* the edge list is the preimage of the bond set under a symmetry of that set, so it *is* the
+  bond set;
+* `coords`, `pair_dis` and the LAS mask are read off the molecule directly and never permuted.
+
+So the guard now states the invariant rather than the symptom: a non-identity order is accepted
+when it preserves the bond graph and the node features, and rejected otherwise. Running
+`test_atom_order.py --ids` over those 54 gives 105 of 107 featurisations self-consistent, with
+both failures on the RDKit conformer rather than the crystal pose — `5jm4` because ETKDG places
+two carbons at 0.000000 A apart, and `5ok3` because 2 of its 302 bonds stretch past 2.5 A. Those
+are degenerate conformers, not atom-order disagreements, and the test now says so by name.
+
+### Hydrogens
+
+`read_ligand` strips them. `extract_torchdrug_feature_from_mol` takes `coords` from the molecule
+and the node features from a reparse of its canonical SMILES, where hydrogens are implicit, so a
+ligand read with explicit ones yields more coordinates than feature rows and trips a count assert
+whose message is empty. Across the whole 16,379-complex training split exactly three ligands have
+explicit hydrogens here — 1cps (18 to 16 atoms), 1mmr (35 to 33) and 4oho (33 to 32) — and all
+three were among the failures. For the other 16,376 the call is a no-op, so it cannot move a
+number that already exists, the CASF golden included.
+
+### What is still dropped
+
+Sixteen complexes out of 16,379 (0.098%) survive none of this: their mol2 gives RDKit a
+`BondType.UNSPECIFIED`, and TankBind's bond featuriser has no slot for one. Inventing a slot
+would change the featuriser the CASF golden is reproduced with, so `train_complexes.py` drops
+them, names them in `summary.json` and in a `dropped.json` beside the cache, and **raises if more
+than 1% of a split fails** — attrition is survivable, breakage must not arrive dressed as a
+slightly smaller training set. `embed_complexes.py` drops nothing, because a missing complex in
+an evaluation set changes the score being compared.
+
 ## Training in compute windows
 
 `train_complexes.py` takes `--state <file>` and `--max-minutes <n>`. The state file is rewritten

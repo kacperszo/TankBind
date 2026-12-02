@@ -75,7 +75,17 @@ warnings.filterwarnings("ignore")
 
 
 def read_ligand(complex_dir: str, cid: str):
-    """PDBbind ships both; the sdf fails to sanitise for some complexes and the mol2 does not."""
+    """PDBbind ships both; the sdf fails to sanitise for some complexes and the mol2 does not.
+
+    Hydrogens come off because `extract_torchdrug_feature_from_mol` takes `coords` from this
+    molecule and the node features from a reparse of its canonical SMILES, where hydrogens are
+    implicit. A ligand read with explicit hydrogens therefore produces more coordinates than
+    feature rows and trips that function's count assert with an empty message. Measured over
+    the whole 16,379-complex PDBbind training split on 2026-12-02: exactly three ligands have
+    explicit hydrogens here -- 1cps (18 -> 16), 1mmr (35 -> 33) and 4oho (33 -> 32) -- and all
+    three are among the complexes that were failing. For the other 16,376 the call is a no-op,
+    so this cannot move a number that already exists, including the CASF golden.
+    """
     for name, reader in ((f"{cid}_ligand.mol2", Chem.MolFromMol2File),
                          (f"{cid}_ligand.sdf", None)):
         path = os.path.join(complex_dir, name)
@@ -84,7 +94,7 @@ def read_ligand(complex_dir: str, cid: str):
         mol = reader(path, sanitize=True) if reader else next(
             (m for m in Chem.SDMolSupplier(path, sanitize=True) if m is not None), None)
         if mol is not None:
-            return mol
+            return Chem.RemoveHs(mol)
     raise ValueError("no readable ligand")
 
 

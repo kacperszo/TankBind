@@ -220,14 +220,47 @@ def extract_torchdrug_feature_from_mol(mol, has_LAS_mask=False):
     edge_weight = torch.from_numpy(edge_weight_np)
     assert edge_weight.max() == 1
     assert edge_weight.min() == 1
-    assert coords.shape[0] == compound_node_features.shape[0]
+    # An empty AssertionError cost an hour of diagnosis on 2026-12-02; say what it means.
+    # The usual cause is a molecule carrying explicit hydrogens, which the canonical
+    # SMILES this reparses drops. `read_ligand` strips them for that reason.
+    assert coords.shape[0] == compound_node_features.shape[0], (
+        f"{coords.shape[0]} coordinates but {compound_node_features.shape[0]} feature "
+        f"rows: the molecule and its canonical SMILES disagree on how many atoms it has, "
+        f"usually because it carries explicit hydrogens")
     # A count cannot see a permutation, so check the orders themselves: after the renumber
-    # above, writing the canonical SMILES must emit the atoms in the order they are stored in.
+    # above, writing the canonical SMILES must emit the atoms in the order they are stored in --
+    # OR emit them in an order that no feature in this function can tell apart from that one.
+    #
+    # The second case is not a loophole, it is most of symmetric chemistry. Canonical ranking
+    # breaks ties between symmetry-equivalent atoms arbitrarily, so for a molecule with a graph
+    # automorphism the renumber lands on *an* automorphic image rather than on the identity, and
+    # renumbering again does not converge -- it oscillates. 1l83 is benzene in T4 lysozyme and
+    # comes back as [2, 1, 0, 5, 4, 3], a reflection of the hexagon. Requiring the identity
+    # rejected 54 of the 16,379 PDBbind training complexes on 2026-12-02, every one of them
+    # harmlessly: measured, all 54 were bond-preserving, feature-preserving permutations.
+    #
+    # Under such a permutation sigma: node features are constant on each symmetry class, so row
+    # i's contents are atom i's contents whichever image was emitted; the edge list is
+    # sigma^-1(bonds) = bonds; and `coords`, `pair_dis` and the LAS mask are read off `mol`
+    # directly and never permuted at all. So check the invariant rather than the symptom.
     order = smiles_atom_output_order(mol)
     if order != list(range(mol.GetNumAtoms())):
-        raise ValueError(
-            "ligand atom order is not canonical after renumbering, so `coords` and the node "
-            f"features describe different atoms: _smilesAtomOutputOrder = {order}")
+        position = [0] * mol.GetNumAtoms()
+        for emitted_at, atom in enumerate(order):
+            position[atom] = emitted_at
+        bonds = {frozenset((b.GetBeginAtomIdx(), b.GetEndAtomIdx())) for b in mol.GetBonds()}
+        restored = np.empty_like(node_feature)
+        restored[np.asarray(order)] = node_feature
+        if {frozenset(position[a] for a in bond) for bond in bonds} != bonds:
+            raise ValueError(
+                "ligand atom order is not canonical after renumbering and the permutation is "
+                "not a graph automorphism, so `coords` and the node features describe different "
+                f"atoms: _smilesAtomOutputOrder = {order}")
+        if not np.array_equal(restored, node_feature):
+            raise ValueError(
+                "ligand atom order is not canonical after renumbering and the node features are "
+                "not invariant under the permutation, so `coords` and the node features describe "
+                f"different atoms: _smilesAtomOutputOrder = {order}")
     edge_feature = torch.from_numpy(edge_feature_np)
     x = (coords, compound_node_features, edge_list, edge_feature, pair_dis_distribution)
     return x
