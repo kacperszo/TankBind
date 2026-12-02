@@ -14,7 +14,8 @@ from data import TankBind_prediction
 
 
 def main():
-    val = build_dataset('/outputs/cache/labels', '/data', '/data/labels.csv', validation=True)
+    val, _dropped = build_dataset('/outputs/cache/labels', '/data', '/data/labels.csv',
+                                  validation=True)
     inference = TankBind_prediction('/outputs/trained_work')
     assert len(val) == len(inference) == 2
     for i in range(len(val)):

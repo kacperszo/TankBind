@@ -67,13 +67,51 @@ class Contract(unittest.TestCase):
                 (processed / 'data.pt').touch()
                 return [1]
             with patch.object(train, 'TankBindDataSet', side_effect=dataset), patch.object(
-                    train, 'featurise', return_value=(pd.DataFrame({'id': ['a']}), {}, {})) as features:
+                    train, 'featurise', return_value=(pd.DataFrame({'id': ['a']}), {}, {}, [])) as features:
                 for val in [False, False, True]:
                     train.build_dataset(str(root / 'cache'), str(root), str(labels), validation=val)
                 self.assertEqual(features.call_count, 2)
                 self.assertEqual(calls[0][0], calls[1][0])
                 self.assertEqual(calls[1][1], {})
                 self.assertNotEqual(calls[0][0], calls[2][0])
+
+    def test_featurisation_failures_are_dropped_within_a_cap_and_fatal_above_it(self):
+        """Attrition is survivable; breakage must not arrive dressed as a smaller training set.
+
+        A handful of PDBbind ligands cannot be featurised by this fork at all — 16 of 16,379 on
+        2026-12-02, all of them mol2 files giving RDKit a `BondType.UNSPECIFIED` that TankBind's
+        bond featuriser has no slot for. Raising on those cost a 1 h 07 min featurisation pass
+        and the whole run. Dropping them silently would be worse, so the policy is a cap plus a
+        record, and both halves are pinned here.
+        """
+        def labels(n):
+            return {f"c{i:04d}": 1.0 for i in range(n)}
+
+        for failures, total, fatal in ((1, 1000, False), (16, 16379, False),
+                                       (11, 1000, True), (1, 10, True)):
+            with self.subTest(failures=failures, total=total):
+                missing = {f"c{i:04d}" for i in range(failures)}
+
+                def fake_isdir(path, missing=missing):
+                    return Path(path).name not in missing
+
+                with patch.object(train.os.path, 'isdir', side_effect=fake_isdir), \
+                        patch.object(train, 'PDBParser'), \
+                        patch.object(train, 'get_clean_res_list'), \
+                        patch.object(train, 'get_protein_feature'), \
+                        patch.object(train, 'read_ligand'), \
+                        patch.object(train, 'extract_torchdrug_feature_from_mol',
+                                     return_value=(0, 0, 0, 0, 0)), \
+                        patch.object(train, 'trim_bond_features'), \
+                        patch.object(train, 'np', **{'array.side_effect': np.array}):
+                    if fatal:
+                        with self.assertRaises(ValueError) as caught:
+                            train.featurise('/data', labels(total))
+                        self.assertIn('breakage, not attrition', str(caught.exception))
+                    else:
+                        _info, _p, _c, dropped = train.featurise('/data', labels(total))
+                        self.assertEqual(len(dropped), failures)
+                        self.assertTrue(all('no directory' in d for d in dropped))
 
     def test_validation_uses_affinity_without_distance_target(self):
         model = Model()

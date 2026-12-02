@@ -66,7 +66,7 @@ warnings.filterwarnings("ignore")
 
 
 def featurise(complexes: str, labels: dict[str, float], *, validation=False,
-              conformer_seed=0, conformer_dir=None):
+              conformer_seed=0, conformer_dir=None, max_drop=0.01):
     """Crystal training targets; inference-compatible RDKit validation inputs."""
     parser = PDBParser(QUIET=True)
     protein_dict, compound_dict, rows, failed = {}, {}, [], []
@@ -100,9 +100,24 @@ def featurise(complexes: str, labels: dict[str, float], *, validation=False,
         except Exception as e:
             failed.append(f"{cid}: {type(e).__name__}: {e}")
 
+    # A complex that cannot be featurised is dropped, not fatal -- but only within a cap, so a
+    # systematic breakage cannot arrive dressed as a slightly smaller training set. The cap was
+    # set after measuring the real rate: on 2026-12-02, 16 of 16,379 PDBbind training complexes
+    # (0.098%) survive every fix in this fork, all of them ligands whose mol2 gives RDKit a
+    # `BondType.UNSPECIFIED` that TankBind's bond featuriser has no slot for. Inventing a slot
+    # would change the featuriser the CASF golden is reproduced with, so they are dropped.
+    #
+    # This is NOT the policy for an evaluation set, where a missing complex changes the score
+    # being compared. `embed_complexes.py` still refuses to drop anything.
+    kept = len(rows)
+    if failed and kept and len(failed) / (kept + len(failed)) > max_drop:
+        raise ValueError(f"{len(failed)} of {kept + len(failed)} complexes failed to featurise, "
+                         f"above the {max_drop:.1%} cap -- this is a breakage, not attrition: "
+                         + "; ".join(failed))
     if failed:
-        raise ValueError("requested complexes failed to featurise: " + "; ".join(failed))
-    return pd.DataFrame(rows), protein_dict, compound_dict
+        print(f"dropped {len(failed)} of {kept + len(failed)} complexes that could not be "
+              f"featurised ({len(failed) / (kept + len(failed)):.3%})")
+    return pd.DataFrame(rows), protein_dict, compound_dict, failed
 
 
 def read_labels(labels_path):
@@ -149,17 +164,25 @@ def build_dataset(root: str, complexes: str, labels_path: str, *, validation=Fal
     identity = cache_identity(complexes, labels, validation, conformer_seed)
     root = Path(root) / ("rdkit-val-v2-" if validation else "crystal-train-v2-") / identity
     processed = root / "processed" / "data.pt"
+    dropped_file = root / "dropped.json"
     if processed.exists():
         dataset = TankBindDataSet(str(root))
         print(f"reusing {processed}: {len(dataset)} complexes")
-        return dataset
+        # The drop list lives beside the cache rather than only in the run that built it, or
+        # every later draw reusing this cache would report a training set it cannot account for.
+        return dataset, json.loads(dropped_file.read_text()) if dropped_file.exists() else []
     conformer_dir = root / "rdkit_ligands"
     conformer_dir.mkdir(parents=True, exist_ok=True)
-    info, protein_dict, compound_dict = featurise(
+    info, protein_dict, compound_dict, dropped = featurise(
         complexes, labels, validation=validation, conformer_seed=conformer_seed,
         conformer_dir=conformer_dir)
-    return TankBindDataSet(str(root), data=info, protein_dict=protein_dict,
-                           compound_dict=compound_dict)
+    # Written before the dataset, not after: `processed/data.pt` existing is what makes this
+    # cache reusable, so a crash between the two would leave a reusable cache whose drop list
+    # had never been recorded and every later draw would report a set it cannot account for.
+    dropped_file.write_text(json.dumps(dropped, indent=1))
+    dataset = TankBindDataSet(str(root), data=info, protein_dict=protein_dict,
+                              compound_dict=compound_dict)
+    return dataset, dropped
 
 
 def run_epoch(model, loader, device, optimiser, relative_k, frozen) -> dict:
@@ -296,11 +319,12 @@ def main() -> int:
     device = resolve_device(args.device)
 
     root = args.cache or args.workdir
-    train_ds = build_dataset(os.path.join(root, Path(args.labels).stem),
-                             args.complexes, args.labels)
-    val_ds = (build_dataset(os.path.join(root, Path(args.val_labels).stem),
-                            args.complexes, args.val_labels, validation=True,
-                            conformer_seed=args.conformer_seed) if args.val_labels else None)
+    train_ds, train_dropped = build_dataset(os.path.join(root, Path(args.labels).stem),
+                                            args.complexes, args.labels)
+    val_ds, val_dropped = (build_dataset(os.path.join(root, Path(args.val_labels).stem),
+                                         args.complexes, args.val_labels, validation=True,
+                                         conformer_seed=args.conformer_seed)
+                           if args.val_labels else (None, []))
     print(f"{len(train_ds)} training complexes"
           + (f", {len(val_ds)} validation" if val_ds else ""))
 
@@ -420,6 +444,8 @@ def main() -> int:
         "resumed_after_epoch": resumed_from,
         "selected_on": "val_affinity_mse" if val_dl else "train_affinity_mse",
         "train_complexes": len(train_ds), "val_complexes": len(val_ds) if val_ds else 0,
+        "train_dropped": len(train_dropped), "val_dropped": len(val_dropped),
+        "dropped": {"train": train_dropped, "val": val_dropped},
         "training_ligand_conformer": "crystal",
         "validation_ligand_conformer": "rdkit" if val_dl else None,
         "validation_conformer_seed": args.conformer_seed if val_dl else None,
