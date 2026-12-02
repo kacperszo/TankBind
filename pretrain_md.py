@@ -346,6 +346,12 @@ def main() -> int:
         va = run_epoch(model, head, val, device, None, args.target, args.batch_size,
                        rng, mean, sd, frozen=False)
         history.append({"epoch": epoch, "train_loss": tr["loss"], "val_loss": va["loss"],
+                        # The harness contract (harness/training.py, HISTORY_COLUMNS) wants
+                        # epoch, train_loss, train_r, val_loss, val_r in every history.csv,
+                        # so a curve can be read without knowing which model wrote it. A
+                        # pretext task has no label to correlate against, so the two R
+                        # columns are present and empty rather than absent or invented.
+                        "train_r": "", "val_r": "",
                         "val_constant": va["constant"], "val_persistence": va["persistence"],
                         "train_frames": tr["frames"], "val_frames": va["frames"]})
         print(f"epoch {epoch:4d}  train {tr['loss']:8.4f}  val {va['loss']:8.4f}  "
